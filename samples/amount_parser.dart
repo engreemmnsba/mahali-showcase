@@ -1,4 +1,4 @@
-// Mahali — lib/core/utils/amount_parser.dart (copied from the real project).
+// Mahali — lib/core/utils/amount_parser.dart. From the earlier single-shop codebase (v1.2.0), not the multi-tenant version.
 
 import 'package:mahali/core/utils/digits.dart';
 

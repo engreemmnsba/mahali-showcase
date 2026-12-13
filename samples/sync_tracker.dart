@@ -1,4 +1,4 @@
-// Mahali — lib/core/sync/write_op.dart + sync_tracker.dart (copied from the real project).
+// Mahali — lib/core/sync/write_op.dart + sync_tracker.dart. From the earlier single-shop codebase (v1.2.0), not the multi-tenant version.
 
 /// نتيجة عملية كتابة على Firestore.
 ///

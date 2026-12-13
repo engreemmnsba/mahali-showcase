@@ -1,150 +1,283 @@
-// Mahali — firestore.rules (excerpt, single-shop version)
-// Copied from the real project. Trimmed: users, catalog, settings, customers, expenses and logs blocks removed.
-// Comments are the original Arabic.
+// Mahali — firestore.rules (excerpt, current multi-tenant version)
+// Copied from the real project. Trimmed: users index rules, account deletion, platform settings,
+// shop settings, products, customers and supplier blocks. Comments are the original Arabic.
+// The platform bootstrap UID is replaced with a placeholder.
 
 rules_version = '2';
-
-// المبدأ: لا شيء مسموح إلا لمستخدم له ملف في users/{uid} و isActive == true.
-// حساب Firebase Auth وحده (بدون ملف موظف) = لا صلاحيات أبداً.
+// ══════════════════════════════════════════════════════════════════════
+// دفتري — قواعد Firestore · عزل كامل بين المحلات
+// 2026-11-02
+//
+// مصدر الحقيقة لصلاحية أي شخص داخل محل:
+//     shops/{shopId}/members/{uid}
+//       { name, email, role: 'admin'|'employee', isActive, permissions{...} }
+// + مالك المحل (shops/{shopId}.ownerId) = أدمن دائماً.
+//
+// users/{uid}.shops = فهرس «أنا عضو بأي محلات» فقط (للتطبيق وللـ claims).
+// role / permissions / isActive العامة في users **لا تعطي أي صلاحية** هنا.
+//
+// النتيجة:
+//  - لا أحد يقرأ ملفات users إلا صاحبها أو سوبر-أدمن المنصة.
+//  - أدمن المحل يدير موظفي محله فقط، ولا يلمس المالك.
+//  - التعطيل والصلاحيات لكل محل لحاله.
+//  - إعدادات المنصة (روابط التحديث…) لسوبر-أدمن فقط.
+//  - المحل الجديد يبدأ تجربة (trial) إجبارياً.
+//  - الحذف/الإلغاء مرة واحدة.
+// ══════════════════════════════════════════════════════════════════════
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // ───────── أدوات مساعدة ─────────
-    function signedIn() {
+    // ───────── أساسيات ─────────
+    function isSignedIn() {
       return request.auth != null;
     }
 
-    function profilePath() {
-      return /databases/$(database)/documents/users/$(request.auth.uid);
+    function userPath(uid) {
+      return /databases/$(database)/documents/users/$(uid);
     }
 
-    function hasProfile() {
-      return signedIn() && exists(profilePath());
+    function shopPath(shopId) {
+      return /databases/$(database)/documents/shops/$(shopId);
     }
 
-    function me() {
-      return get(profilePath()).data;
+    function memberPath(shopId, uid) {
+      return /databases/$(database)/documents/shops/$(shopId)/members/$(uid);
     }
 
-    // صارم: الحقل لازم يكون true صراحة
-    function isActive() {
-      return hasProfile() && me().get('isActive', false) == true;
+    // ───────── منصة ─────────
+    // UID الإقلاع لأدمن المنصة — نفس القيمة في PlatformAdminService.bootstrapUid
+    function platformBootstrapUid() {
+      return '<PLATFORM_ADMIN_UID>';
     }
 
-    function isAdmin() {
-      return isActive() && me().get('role', '') == 'admin';
+    function platformAdminUids() {
+      return exists(/databases/$(database)/documents/settings/platform)
+        ? get(/databases/$(database)/documents/settings/platform)
+            .data.get('adminUids', [])
+        : [];
     }
 
-    function can(permission) {
-      return isAdmin()
-        || (isActive() && me().get('permissions', {}).get(permission, false) == true);
+    function isSuperAdmin() {
+      return isSignedIn() && (
+        request.auth.token.get('admin', false) == true
+        || request.auth.uid in platformAdminUids()
+      );
     }
 
-    function data() {
-      return request.resource.data;
+    function systemNotBootstrapped() {
+      return !exists(/databases/$(database)/documents/settings/system);
     }
 
-    function ownedBy(field) {
-      return data().get(field, '') == request.auth.uid;
+    function notInMaintenance() {
+      return !exists(/databases/$(database)/documents/_migration/status)
+        || get(/databases/$(database)/documents/_migration/status)
+             .data.get('inMaintenance', false) != true;
     }
 
-    function changedOnly(keys) {
-      return data().diff(resource.data).affectedKeys().hasOnly(keys);
+    // ───────── العضوية لكل محل ─────────
+    function isShopOwnerDoc(shopId) {
+      return isSignedIn()
+        && exists(shopPath(shopId))
+        && get(shopPath(shopId)).data.get('ownerId', '') == request.auth.uid;
     }
 
-    function validAmount() {
-      return data().amount is number
-        && data().amount > 0
-        && data().amount < 1000000;
+    function hasMemberDoc(shopId) {
+      return isSignedIn() && exists(memberPath(shopId, request.auth.uid));
     }
 
-    // وقت الجهاز: لا مستقبل (+10 دقائق سماحية للساعة)، ولا أقدم من 30 يوم
-    // (30 يوم = أقصى فترة نقبل فيها عمليات مخزّنة أوفلاين).
-    function validClientTime() {
-      return data().createdAt is timestamp
-        && data().createdAt <= request.time + duration.value(10, 'm')
-        && data().createdAt >= request.time - duration.value(30, 'd');
+    function myMember(shopId) {
+      return get(memberPath(shopId, request.auth.uid)).data;
     }
 
-    // إن وُجد serverCreatedAt لازم يكون FieldValue.serverTimestamp()
-    function validServerStamp() {
-      return !('serverCreatedAt' in data()) || data().serverCreatedAt == request.time;
+    function isShopMember(shopId) {
+      return isShopOwnerDoc(shopId) || hasMemberDoc(shopId);
     }
 
-    function notDeleted() {
-      return data().get('isDeleted', false) == false;
+    // عضو نشط (المعطّل في هذا المحل = لا شيء)
+    function isActiveMember(shopId) {
+      return isShopOwnerDoc(shopId)
+        || (hasMemberDoc(shopId)
+            && myMember(shopId).get('isActive', true) != false);
     }
 
-    function wasNotDeleted() {
-      return resource.data.get('isDeleted', false) == false;
+    function isActiveShopAdmin(shopId) {
+      return isShopOwnerDoc(shopId)
+        || (hasMemberDoc(shopId)
+            && myMember(shopId).get('isActive', true) != false
+            && myMember(shopId).get('role', '') == 'admin');
     }
 
-    function validUserDoc() {
-      return data().role in ['admin', 'employee']
-        && data().isActive is bool
-        && data().email is string
-        && data().name is string;
+    // صلاحية داخل المحل: أدمن المحل، أو موظف نشط عنده الصلاحية في هذا المحل
+    function can(shopId, field) {
+      return isActiveShopAdmin(shopId)
+        || (isActiveMember(shopId)
+            && myMember(shopId).get('permissions', {}).get(field, false) == true);
     }
 
-    // ... (users, products, paymentMethods, settings, customers removed from this excerpt)
-
-    // ───────── المبيعات ─────────
-    match /sales/{id} {
-      allow read: if can('canViewSales');
-
-      allow create: if isActive()
-        && ownedBy('createdBy')
-        && validAmount()
-        && data().paymentType in ['cash', 'app', 'debt']
-        && (data().paymentType != 'debt' || data().customerId is string)
-        && notDeleted()
-        && validClientTime()
-        && validServerStamp();
-
-      allow update:
-        // حذف ناعم: صلاحية الحذف فقط، وما يتغير إلا حقول الحذف
-        if (can('canDeleteSales')
-            && wasNotDeleted()
-            && changedOnly(['isDeleted', 'deletedBy', 'deletedAt'])
-            && data().isDeleted == true
-            && data().deletedBy == request.auth.uid)
-        // تعديل: صلاحية التعديل، بدون حذف وبدون تغيير البائع أو الوقت
-        || (can('canEditSales')
-            && wasNotDeleted()
-            && notDeleted()
-            && data().createdBy == resource.data.createdBy
-            && data().createdAt == resource.data.createdAt
-            && validAmount()
-            && data().paymentType in ['cash', 'app', 'debt']);
-
-      allow delete: if false;
+    // صاحب السجل = المستخدم الحالي (للقراءة: «الموظف يشوف شغله»)
+    function createdByMe() {
+      return resource.data.get('createdBy', '') == request.auth.uid;
     }
 
-    // ───────── حركات حساب الزبون ─────────
-    match /customerTransactions/{id} {
-      allow read: if isActive();
-
-      allow create: if isActive()
-        && ownedBy('createdBy')
-        && data().type in ['sale', 'payment']
-        && data().customerId is string
-        && validAmount()
-        && notDeleted()
-        && validClientTime()
-        && validServerStamp();
-
-      // إلغاء ناعم مرة واحدة فقط (يمنع عكس الرصيد مرتين من جهازين)
-      allow update: if wasNotDeleted()
-        && changedOnly(['isDeleted', 'cancelledBy', 'cancelledAt'])
-        && data().isDeleted == true
-        && data().cancelledBy == request.auth.uid
-        && (isAdmin()
-            || (can('canDeleteSales') && resource.data.get('saleId', '') != ''));
-
-      allow delete: if false;
+    // الكتابة الجديدة لازم تحمل هوية كاتبها الحقيقية (ما في تزوير createdBy)
+    function stampedByMe() {
+      return request.resource.data.get('createdBy', '') == request.auth.uid;
     }
 
-    // ... (expenses, activityLogs removed from this excerpt)
-    // rateLimits وأي مجموعة غير مذكورة: ممنوعة على التطبيق (Cloud Functions فقط)
+    function ownerOf(shopId) {
+      return get(shopPath(shopId)).data.get('ownerId', '');
+    }
+
+    // ... (users/{uid} index rules, accountDeletionRequests, platform settings removed)
+
+    // ——— تراث الجذر (بعد الهجرة) — مغلق بالكامل ———
+    match /products/{id} { allow read, write: if false; }
+    match /paymentMethods/{id} { allow read, write: if false; }
+    match /customers/{id} { allow read, write: if false; }
+    match /sales/{id} { allow read, write: if false; }
+    match /expenses/{id} { allow read, write: if false; }
+    match /customerTransactions/{id} { allow read, write: if false; }
+    match /suppliers/{id} { allow read, write: if false; }
+    match /supplierTransactions/{id} { allow read, write: if false; }
+    match /activityLogs/{id} { allow read, write: if false; }
+
+    // ——— المحلات ———
+    function shopLifecycleUnchanged() {
+      return request.resource.data.get('status', 'trial')
+          == resource.data.get('status', 'trial')
+        && request.resource.data.get('trialStartedAt', null)
+          == resource.data.get('trialStartedAt', null)
+        && request.resource.data.get('trialEndsAt', null)
+          == resource.data.get('trialEndsAt', null);
+    }
+
+    function shopBrandingOnlyUpdate() {
+      return request.resource.data.diff(resource.data).affectedKeys()
+        .hasOnly(['displayName', 'logoUrl']);
+    }
+
+    // المحل الجديد = تجربة، ونهايتها ≤ 16 يوم (15 + هامش ساعة الجهاز)
+    function validNewTrialShop() {
+      return request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.get('status', '') == 'trial'
+        && request.resource.data.trialEndsAt is timestamp
+        && request.resource.data.trialEndsAt
+             <= request.time + duration.value(16, 'd');
+    }
+
+    function notAlreadyDeleted() {
+      return resource.data.get('isDeleted', false) != true;
+    }
+
+    function onlySoftDeleteFields() {
+      return request.resource.data.diff(resource.data).affectedKeys()
+        .hasOnly(['isDeleted', 'cancelledBy', 'cancelledAt']);
+    }
+
+    match /shops/{shopId} {
+      allow read: if notInMaintenance() && isSignedIn() && (
+        isSuperAdmin()
+        || resource.data.get('ownerId', '') == request.auth.uid
+        || hasMemberDoc(shopId)
+      );
+      allow create: if notInMaintenance() && isSignedIn() && validNewTrialShop();
+      allow update: if notInMaintenance() && (
+        (isActiveShopAdmin(shopId) && shopBrandingOnlyUpdate() && shopLifecycleUnchanged())
+        || isSuperAdmin()
+      );
+
+      // ── أعضاء المحل ──
+      function validMember() {
+        return validRole(request.resource.data.get('role', ''))
+          && request.resource.data.get('isActive', true) is bool
+          && request.resource.data.get('permissions', {}) is map;
+      }
+
+      match /members/{memberId} {
+        // الزملاء بنفس المحل يشوفوا بعض (أسماء منفّذي العمليات)
+        allow read: if notInMaintenance() && (
+          (isSignedIn() && request.auth.uid == memberId)
+          || isActiveMember(shopId)
+          || isSuperAdmin()
+        );
+
+        // أدمن المحل يضيف موظفاً (مش نفسه ومش المالك)
+        allow create: if notInMaintenance()
+          && isActiveShopAdmin(shopId)
+          && request.auth.uid != memberId
+          && ownerOf(shopId) != memberId
+          && validMember();
+        // المالك ينشئ ملفه (نفس batch إنشاء المحل، أو استرجاع)
+        allow create: if notInMaintenance()
+          && isSignedIn()
+          && request.auth.uid == memberId
+          && ownsAfter(shopId)
+          && request.resource.data.get('role', '') == 'admin'
+          && request.resource.data.get('isActive', true) == true;
+
+        allow update: if notInMaintenance()
+          && isActiveShopAdmin(shopId)
+          && request.auth.uid != memberId
+          && ownerOf(shopId) != memberId
+          && validMember()
+          && request.resource.data.get('email', '') == resource.data.get('email', '');
+        // المالك يعدّل ملفه بدون ما يشيل الأدمن أو يعطّل نفسه
+        allow update: if notInMaintenance()
+          && request.auth.uid == memberId
+          && isShopOwnerDoc(shopId)
+          && request.resource.data.get('role', '') == 'admin'
+          && request.resource.data.get('isActive', true) == true;
+        // أي عضو: اسمه فقط
+        allow update: if notInMaintenance()
+          && request.auth.uid == memberId
+          && request.resource.data.diff(resource.data).affectedKeys()
+               .hasOnly(['name', 'updatedAt']);
+
+        allow delete: if notInMaintenance()
+          && isActiveShopAdmin(shopId)
+          && request.auth.uid != memberId
+          && ownerOf(shopId) != memberId;
+
+        allow write: if isSuperAdmin();
+      }
+
+      // ... (shop settings, products, paymentMethods, customers removed)
+
+      // المبيعات: صلاحية «المبيعات» = كل مبيعات المحل؛ غيرها = مبيعاته هو بس
+      match /sales/{id} {
+        allow read: if notInMaintenance() && isActiveMember(shopId)
+          && (can(shopId, 'canViewSales') || createdByMe());
+        allow create: if notInMaintenance() && isActiveMember(shopId) && stampedByMe();
+        allow update: if notInMaintenance()
+          && notAlreadyDeleted()
+          && (can(shopId, 'canEditSales') || can(shopId, 'canDeleteSales'));
+      }
+
+      // المصروفات: صلاحية المصروفات، أو صلاحية المبيعات (حالة الدكان بتجمعها)
+      match /expenses/{id} {
+        allow read: if notInMaintenance()
+          && (can(shopId, 'canViewExpenses') || can(shopId, 'canViewSales'));
+        allow create: if notInMaintenance() && can(shopId, 'canViewExpenses') && stampedByMe();
+        allow update: if notInMaintenance() && isActiveShopAdmin(shopId);
+      }
+
+      // حركات الزبائن: صلاحية الحسابات أو المبيعات، أو حركته هو
+      match /customerTransactions/{id} {
+        allow read: if notInMaintenance() && isActiveMember(shopId)
+          && (can(shopId, 'canViewAccounts') || can(shopId, 'canViewSales') || createdByMe());
+        allow create: if notInMaintenance() && isActiveMember(shopId) && stampedByMe();
+        allow update: if notInMaintenance()
+          && notAlreadyDeleted()
+          && (isActiveShopAdmin(shopId)
+              || (can(shopId, 'canDeleteSales') && onlySoftDeleteFields()));
+      }
+
+      // ... (suppliers, supplierTransactions, activityLogs removed)
+    }
+
+    match /_migration/{docId} {
+      allow read: if true;
+      allow write: if false;
+    }
   }
 }
