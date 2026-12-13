@@ -1,0 +1,150 @@
+// Mahali — firestore.rules (excerpt, single-shop version)
+// Copied from the real project. Trimmed: users, catalog, settings, customers, expenses and logs blocks removed.
+// Comments are the original Arabic.
+
+rules_version = '2';
+
+// المبدأ: لا شيء مسموح إلا لمستخدم له ملف في users/{uid} و isActive == true.
+// حساب Firebase Auth وحده (بدون ملف موظف) = لا صلاحيات أبداً.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ───────── أدوات مساعدة ─────────
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function profilePath() {
+      return /databases/$(database)/documents/users/$(request.auth.uid);
+    }
+
+    function hasProfile() {
+      return signedIn() && exists(profilePath());
+    }
+
+    function me() {
+      return get(profilePath()).data;
+    }
+
+    // صارم: الحقل لازم يكون true صراحة
+    function isActive() {
+      return hasProfile() && me().get('isActive', false) == true;
+    }
+
+    function isAdmin() {
+      return isActive() && me().get('role', '') == 'admin';
+    }
+
+    function can(permission) {
+      return isAdmin()
+        || (isActive() && me().get('permissions', {}).get(permission, false) == true);
+    }
+
+    function data() {
+      return request.resource.data;
+    }
+
+    function ownedBy(field) {
+      return data().get(field, '') == request.auth.uid;
+    }
+
+    function changedOnly(keys) {
+      return data().diff(resource.data).affectedKeys().hasOnly(keys);
+    }
+
+    function validAmount() {
+      return data().amount is number
+        && data().amount > 0
+        && data().amount < 1000000;
+    }
+
+    // وقت الجهاز: لا مستقبل (+10 دقائق سماحية للساعة)، ولا أقدم من 30 يوم
+    // (30 يوم = أقصى فترة نقبل فيها عمليات مخزّنة أوفلاين).
+    function validClientTime() {
+      return data().createdAt is timestamp
+        && data().createdAt <= request.time + duration.value(10, 'm')
+        && data().createdAt >= request.time - duration.value(30, 'd');
+    }
+
+    // إن وُجد serverCreatedAt لازم يكون FieldValue.serverTimestamp()
+    function validServerStamp() {
+      return !('serverCreatedAt' in data()) || data().serverCreatedAt == request.time;
+    }
+
+    function notDeleted() {
+      return data().get('isDeleted', false) == false;
+    }
+
+    function wasNotDeleted() {
+      return resource.data.get('isDeleted', false) == false;
+    }
+
+    function validUserDoc() {
+      return data().role in ['admin', 'employee']
+        && data().isActive is bool
+        && data().email is string
+        && data().name is string;
+    }
+
+    // ... (users, products, paymentMethods, settings, customers removed from this excerpt)
+
+    // ───────── المبيعات ─────────
+    match /sales/{id} {
+      allow read: if can('canViewSales');
+
+      allow create: if isActive()
+        && ownedBy('createdBy')
+        && validAmount()
+        && data().paymentType in ['cash', 'app', 'debt']
+        && (data().paymentType != 'debt' || data().customerId is string)
+        && notDeleted()
+        && validClientTime()
+        && validServerStamp();
+
+      allow update:
+        // حذف ناعم: صلاحية الحذف فقط، وما يتغير إلا حقول الحذف
+        if (can('canDeleteSales')
+            && wasNotDeleted()
+            && changedOnly(['isDeleted', 'deletedBy', 'deletedAt'])
+            && data().isDeleted == true
+            && data().deletedBy == request.auth.uid)
+        // تعديل: صلاحية التعديل، بدون حذف وبدون تغيير البائع أو الوقت
+        || (can('canEditSales')
+            && wasNotDeleted()
+            && notDeleted()
+            && data().createdBy == resource.data.createdBy
+            && data().createdAt == resource.data.createdAt
+            && validAmount()
+            && data().paymentType in ['cash', 'app', 'debt']);
+
+      allow delete: if false;
+    }
+
+    // ───────── حركات حساب الزبون ─────────
+    match /customerTransactions/{id} {
+      allow read: if isActive();
+
+      allow create: if isActive()
+        && ownedBy('createdBy')
+        && data().type in ['sale', 'payment']
+        && data().customerId is string
+        && validAmount()
+        && notDeleted()
+        && validClientTime()
+        && validServerStamp();
+
+      // إلغاء ناعم مرة واحدة فقط (يمنع عكس الرصيد مرتين من جهازين)
+      allow update: if wasNotDeleted()
+        && changedOnly(['isDeleted', 'cancelledBy', 'cancelledAt'])
+        && data().isDeleted == true
+        && data().cancelledBy == request.auth.uid
+        && (isAdmin()
+            || (can('canDeleteSales') && resource.data.get('saleId', '') != ''));
+
+      allow delete: if false;
+    }
+
+    // ... (expenses, activityLogs removed from this excerpt)
+    // rateLimits وأي مجموعة غير مذكورة: ممنوعة على التطبيق (Cloud Functions فقط)
+  }
+}
